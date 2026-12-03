@@ -6,30 +6,48 @@ declare(strict_types=1);
  * MDRRMO Emergency Reporting API
  * POST /api/incidents/create.php
  *
- * Supports:
- * - JSON requests
- * - FormData requests
- * - GPS coordinates
- * - PostgreSQL incident storage
+ * Features:
+ * - CORS support for Hatchable website
+ * - OPTIONS preflight handling
+ * - JSON and FormData requests
+ * - GPS coordinate validation
+ * - PostgreSQL incident insertion
+ * - PostGIS geometry generation
  * - Actual image storage using PostgreSQL BYTEA
- * - Photo metadata and retrieval path
+ * - Photo metadata storage
+ * - Photo retrieval path generation
  */
 
-/* =====================================================
-   1. CORS CONFIGURATION
-===================================================== */
+// =====================================================
+// 1. CORS CONFIGURATION
+// =====================================================
 
-// This endpoint is public and does not use cookie credentials.
-header('Access-Control-Allow-Origin: *');
-header('Access-Control-Allow-Methods: POST, OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
-header('Access-Control-Max-Age: 86400');
+$allowedOrigins = [
+    'https://mdrrmo-constituents-zlnw.hatchable.site'
+];
+
+$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+
+if ($origin !== '') {
+    if (!in_array($origin, $allowedOrigins, true)) {
+        http_response_code(403);
+        exit;
+    }
+
+    header('Access-Control-Allow-Origin: ' . $origin);
+}
+
 header('Vary: Origin');
+header('Access-Control-Allow-Methods: POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept');
+header('Access-Control-Max-Age: 86400');
 header('X-Content-Type-Options: nosniff');
+header('Content-Type: application/json; charset=utf-8');
 
-/* =====================================================
-   2. HANDLE PREFLIGHT
-===================================================== */
+// =====================================================
+// 2. HANDLE CORS PREFLIGHT
+// IMPORTANT: Must happen before database connection.
+// =====================================================
 
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
 
@@ -38,11 +56,9 @@ if ($method === 'OPTIONS') {
     exit;
 }
 
-/* =====================================================
-   3. JSON RESPONSE
-===================================================== */
-
-header('Content-Type: application/json; charset=utf-8');
+// =====================================================
+// 3. JSON RESPONSE FUNCTION
+// =====================================================
 
 function respond(int $status, array $data): never
 {
@@ -56,9 +72,9 @@ function respond(int $status, array $data): never
     exit;
 }
 
-/* =====================================================
-   4. VALIDATE REQUEST METHOD
-===================================================== */
+// =====================================================
+// 4. VALIDATE REQUEST METHOD
+// =====================================================
 
 if ($method !== 'POST') {
     header('Allow: POST, OPTIONS');
@@ -69,21 +85,19 @@ if ($method !== 'POST') {
     ]);
 }
 
-/* =====================================================
-   5. MAIN PROCESS
-===================================================== */
+// =====================================================
+// 5. DATABASE CONNECTION
+// =====================================================
 
 $pdo = null;
 
 try {
 
-    /* DATABASE CONNECTION */
-
-    require_once __DIR__ . '/../../../src/db_connection.php';
+    require_once dirname(__DIR__, 3) . '/src/db_connection.php';
 
     if (!function_exists('getDatabaseConnection')) {
         throw new RuntimeException(
-            'Database connection helper was not loaded.'
+            'Database connection helper not found.'
         );
     }
 
@@ -91,7 +105,7 @@ try {
 
     if (!$pdo instanceof PDO) {
         throw new RuntimeException(
-            'Invalid database connection.'
+            'Invalid PostgreSQL database connection.'
         );
     }
 
@@ -100,9 +114,9 @@ try {
         PDO::ERRMODE_EXCEPTION
     );
 
-    /* =================================================
-       6. READ REQUEST DATA
-    ================================================= */
+    // =================================================
+    // 6. READ REQUEST DATA
+    // =================================================
 
     $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
 
@@ -121,9 +135,14 @@ try {
 
     } else {
 
+        // FormData / multipart form submission
         $data = $_POST;
 
     }
+
+    // =================================================
+    // 7. EXTRACT FORM VALUES
+    // =================================================
 
     $emergencyType = trim(
         (string)($data['emergency_type'] ?? '')
@@ -141,9 +160,9 @@ try {
 
     $accuracyRaw = $data['gps_accuracy'] ?? null;
 
-    /* =================================================
-       7. VALIDATE EMERGENCY TYPE
-    ================================================= */
+    // =================================================
+    // 8. VALIDATE EMERGENCY TYPE
+    // =================================================
 
     $allowedTypes = [
         'Flood',
@@ -164,9 +183,9 @@ try {
         ]);
     }
 
-    /* =================================================
-       8. VALIDATE DESCRIPTION
-    ================================================= */
+    // =================================================
+    // 9. VALIDATE DESCRIPTION
+    // =================================================
 
     if ($description === '') {
         respond(422, [
@@ -182,9 +201,9 @@ try {
         ]);
     }
 
-    /* =================================================
-       9. VALIDATE PERSONS AFFECTED
-    ================================================= */
+    // =================================================
+    // 10. VALIDATE PERSONS AFFECTED
+    // =================================================
 
     if (
         $personsRaw === null ||
@@ -199,9 +218,9 @@ try {
 
     $personsAffected = (int)$personsRaw;
 
-    /* =================================================
-       10. VALIDATE GPS COORDINATES
-    ================================================= */
+    // =================================================
+    // 11. VALIDATE GPS COORDINATES
+    // =================================================
 
     if (
         !is_numeric($latitudeRaw) ||
@@ -228,9 +247,9 @@ try {
         ]);
     }
 
-    /* =================================================
-       11. VALIDATE GPS ACCURACY
-    ================================================= */
+    // =================================================
+    // 12. VALIDATE GPS ACCURACY
+    // =================================================
 
     $accuracy = null;
 
@@ -249,29 +268,53 @@ try {
         $accuracy = (float)$accuracyRaw;
     }
 
-    /* =================================================
-       12. PROCESS OPTIONAL PHOTO
-    ================================================= */
+    // =================================================
+    // 13. PROCESS OPTIONAL PHOTO
+    // =================================================
 
     $photoBytes = null;
     $photoMime = null;
     $photoFilename = null;
+    $photoBase64 = null;
 
     if (
         isset($_FILES['photo']) &&
+        is_array($_FILES['photo']) &&
         $_FILES['photo']['error'] !== UPLOAD_ERR_NO_FILE
     ) {
 
         $photo = $_FILES['photo'];
 
         if ($photo['error'] !== UPLOAD_ERR_OK) {
+
+            $uploadMessages = [
+                UPLOAD_ERR_INI_SIZE =>
+                    'Photo exceeds the server upload limit.',
+
+                UPLOAD_ERR_FORM_SIZE =>
+                    'Photo exceeds the allowed form size.',
+
+                UPLOAD_ERR_PARTIAL =>
+                    'Photo upload was incomplete.',
+
+                UPLOAD_ERR_NO_TMP_DIR =>
+                    'Server temporary upload directory is missing.',
+
+                UPLOAD_ERR_CANT_WRITE =>
+                    'Server could not write the uploaded photo.',
+
+                UPLOAD_ERR_EXTENSION =>
+                    'Photo upload was blocked by a PHP extension.'
+            ];
+
             respond(422, [
                 'success' => false,
-                'message' => 'Photo upload failed.'
+                'message' => $uploadMessages[$photo['error']]
+                    ?? 'Photo upload failed.'
             ]);
         }
 
-        // Maximum file size: 5 MB
+        // Maximum photo size: 5 MB
 
         if ($photo['size'] > 5 * 1024 * 1024) {
             respond(422, [
@@ -290,7 +333,7 @@ try {
             ]);
         }
 
-        // Detect actual image MIME type
+        // Detect actual MIME type
 
         $finfo = new finfo(FILEINFO_MIME_TYPE);
 
@@ -310,6 +353,15 @@ try {
             ]);
         }
 
+        // Verify that the uploaded file is a readable image
+
+        if (@getimagesize($photo['tmp_name']) === false) {
+            respond(422, [
+                'success' => false,
+                'message' => 'The uploaded file is not a valid image.'
+            ]);
+        }
+
         // Read actual binary image data
 
         $photoBytes = file_get_contents($photo['tmp_name']);
@@ -321,17 +373,15 @@ try {
             ]);
         }
 
-        if (strlen($photoBytes) > 5 * 1024 * 1024) {
-            respond(422, [
-                'success' => false,
-                'message' => 'Photo must not exceed 5 MB.'
-            ]);
-        }
+        // Convert binary image to Base64.
+        // PostgreSQL will convert it back to BYTEA using decode().
 
-        // Sanitize original filename
+        $photoBase64 = base64_encode($photoBytes);
+
+        // Sanitize filename
 
         $photoFilename = basename(
-            (string)$photo['name']
+            str_replace('\\', '/', (string)$photo['name'])
         );
 
         $photoFilename = preg_replace(
@@ -347,9 +397,9 @@ try {
         );
     }
 
-    /* =================================================
-       13. INSERT INCIDENT INTO POSTGRESQL
-    ================================================= */
+    // =================================================
+    // 14. INSERT INCIDENT INTO POSTGRESQL
+    // =================================================
 
     $pdo->beginTransaction();
 
@@ -374,6 +424,7 @@ try {
             updated_at
 
         )
+
         VALUES (
 
             :emergency_type,
@@ -392,7 +443,7 @@ try {
             :description,
             :persons_affected,
 
-            :photo_data,
+            decode(:photo_data_base64, 'base64'),
             :photo_mime,
             :photo_filename,
             NULL,
@@ -402,6 +453,7 @@ try {
             CURRENT_TIMESTAMP
 
         )
+
         RETURNING incident_id, reported_at
     ";
 
@@ -452,9 +504,9 @@ try {
     );
 
     $stmt->bindValue(
-        ':photo_data',
-        $photoBytes,
-        $photoBytes === null ? PDO::PARAM_NULL : PDO::PARAM_LOB
+        ':photo_data_base64',
+        $photoBase64,
+        $photoBase64 === null ? PDO::PARAM_NULL : PDO::PARAM_STR
     );
 
     $stmt->bindValue(
@@ -481,9 +533,11 @@ try {
 
     $incidentId = (int)$incident['incident_id'];
 
-    /* =================================================
-       14. SAVE PHOTO RETRIEVAL PATH
-    ================================================= */
+    // =================================================
+    // 15. SAVE PHOTO RETRIEVAL PATH
+    // =================================================
+
+    $photoPath = null;
 
     if ($photoBytes !== null) {
 
@@ -501,38 +555,47 @@ try {
         ]);
     }
 
-    /* =================================================
-       15. COMMIT TRANSACTION
-    ================================================= */
+    // =================================================
+    // 16. COMMIT TRANSACTION
+    // =================================================
 
     $pdo->commit();
 
-    /* =================================================
-       16. SUCCESS RESPONSE
-    ================================================= */
+    // =================================================
+    // 17. SUCCESS RESPONSE
+    // =================================================
 
     respond(201, [
         'success' => true,
+
         'message' => 'Emergency report submitted successfully.',
 
         'incident_id' => $incidentId,
 
         'reported_at' => $incident['reported_at'],
 
+        'emergency_type' => $emergencyType,
+
+        'persons_affected' => $personsAffected,
+
+        'latitude' => $latitude,
+
+        'longitude' => $longitude,
+
         'photo_uploaded' => $photoBytes !== null,
 
         'photo_filename' => $photoFilename,
 
-        'photo_path' => $photoBytes !== null
-            ? '/api/incidents/photo.php?id=' . $incidentId
-            : null
+        'photo_mime' => $photoMime,
+
+        'photo_path' => $photoPath
     ]);
 
 } catch (Throwable $e) {
 
-    /* =================================================
-       17. ERROR HANDLING
-    ================================================= */
+    // =================================================
+    // 18. ERROR HANDLING
+    // =================================================
 
     if ($pdo instanceof PDO && $pdo->inTransaction()) {
         $pdo->rollBack();

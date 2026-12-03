@@ -97,7 +97,7 @@ try {
     |--------------------------------------------------------------------------
     */
 
-    require_once _DIR_ . '/../../../src/db_connect.php';
+    require_once __DIR__ . '/../../../src/db_connect.php';
 
     if (!function_exists('getDatabaseConnection')) {
         throw new RuntimeException(
@@ -363,6 +363,26 @@ try {
         ];
     }
 
+    // Photos must be written to a configured persistent Render disk, never
+    // to the container's ephemeral filesystem.
+    $photoStorageDirectory = null;
+    if ($photoUpload !== null) {
+        $configuredStorageDirectory = trim((string)(getenv('INCIDENT_PHOTO_STORAGE_DIR') ?: ''));
+        if ($configuredStorageDirectory === '') {
+            respond(503, [
+                'success' => false,
+                'message' => 'Photo storage is not configured. Attach a Render Persistent Disk and set INCIDENT_PHOTO_STORAGE_DIR.'
+            ]);
+        }
+        $photoStorageDirectory = rtrim($configuredStorageDirectory, DIRECTORY_SEPARATOR);
+        if (!is_dir($photoStorageDirectory) || !is_writable($photoStorageDirectory)) {
+            respond(503, [
+                'success' => false,
+                'message' => 'The configured incident photo storage directory does not exist or is not writable.'
+            ]);
+        }
+    }
+
     /*
     |--------------------------------------------------------------------------
     | CONNECT TO POSTGRESQL
@@ -431,55 +451,51 @@ try {
     $incidentId = (int)$incident['incident_id'];
     $photoUrl = null;
     $photoPath = null;
+    $createdPhotoFile = null;
 
     if ($photoUpload !== null) {
-        $photoTableExists = $pdo
-            ->query("SELECT to_regclass('public.incident_photos') IS NOT NULL")
-            ->fetchColumn();
-
-        if (!$photoTableExists) {
-            throw new RuntimeException(
-                'Photo storage is not initialized. Apply migrations/001_create_incident_photos.sql before accepting photo uploads.'
-            );
-        }
-
-        // Random 128-bit suffix plus a database UNIQUE constraint prevents collisions.
+        // A cryptographically random suffix avoids filename collisions.
         $photoPath = sprintf(
             'incident-%d-%s.%s',
             $incidentId,
             bin2hex(random_bytes(16)),
             $photoUpload['extension']
         );
+        $createdPhotoFile = $photoStorageDirectory . DIRECTORY_SEPARATOR . $photoPath;
 
-        $photoInsert = $pdo->prepare("
-            INSERT INTO public.incident_photos (
-                incident_id,
-                storage_key,
-                mime_type,
-                original_filename,
-                file_size,
-                photo_data,
-                created_at
-            )
-            VALUES (
-                :incident_id,
-                :storage_key,
-                :mime_type,
-                :original_filename,
-                :file_size,
-                decode(:photo_base64, 'base64'),
-                CURRENT_TIMESTAMP
-            )
-        ");
+        // Exclusive creation fails safely if a filename ever collides.
+        $photoHandle = @fopen($createdPhotoFile, 'xb');
+        if ($photoHandle === false) {
+            throw new RuntimeException('Could not create a unique incident photo file on persistent storage.');
+        }
 
-        $photoInsert->execute([
-            ':incident_id' => $incidentId,
-            ':storage_key' => $photoPath,
-            ':mime_type' => $photoUpload['mime_type'],
-            ':original_filename' => $photoUpload['original_filename'],
-            ':file_size' => $photoUpload['file_size'],
-            ':photo_base64' => base64_encode($photoUpload['bytes'])
+        try {
+            $written = fwrite($photoHandle, $photoUpload['bytes']);
+            if ($written !== strlen($photoUpload['bytes'])) {
+                throw new RuntimeException('The incident photo could not be written completely.');
+            }
+            if (!fflush($photoHandle)) {
+                throw new RuntimeException('The incident photo could not be flushed to persistent storage.');
+            }
+        } finally {
+            fclose($photoHandle);
+        }
+
+        // Use only the existing photo_path column in emergency_incidents.
+        $photoUpdate = $pdo->prepare(
+            'UPDATE public.emergency_incidents
+                SET photo_path = :photo_path,
+                    updated_at = CURRENT_TIMESTAMP
+              WHERE incident_id = :incident_id'
+        );
+        $photoUpdate->execute([
+            ':photo_path' => $photoPath,
+            ':incident_id' => $incidentId
         ]);
+
+        if ($photoUpdate->rowCount() !== 1) {
+            throw new RuntimeException('The incident photo path could not be linked to its incident record.');
+        }
 
         $photoUrl = 'https://mdrrmo-api-w643.onrender.com/api/incidents/photo.php?incident_id='
             . rawurlencode((string)$incidentId);
@@ -506,6 +522,10 @@ try {
 
     if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
         $pdo->rollBack();
+    }
+
+    if (isset($createdPhotoFile) && is_string($createdPhotoFile) && is_file($createdPhotoFile)) {
+        @unlink($createdPhotoFile);
     }
 
     /*

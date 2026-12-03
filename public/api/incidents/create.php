@@ -358,7 +358,7 @@ try {
             'bytes' => $photoBytes,
             'mime_type' => $mime,
             'extension' => $mimeExtensions[$mime],
-            'original_filename' => mb_substr($originalFilename, 0, 255),
+            'original_filename' => substr($originalFilename, 0, 255),
             'file_size' => $photoSize
         ];
     }

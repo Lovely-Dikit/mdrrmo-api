@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 /**
- * Stream a stored incident photo from PostgreSQL.
+ * Stream an incident photo from the Render Persistent Disk.
  * GET /api/incidents/photo.php?incident_id=123
  */
 
@@ -36,46 +36,51 @@ try {
     require_once __DIR__ . '/../../../src/db_connect.php';
     $pdo = getDatabaseConnection();
 
-    $storageReady = $pdo
-        ->query("SELECT to_regclass('public.incident_photos') IS NOT NULL")
-        ->fetchColumn();
-
-    if (!$storageReady) {
-        http_response_code(503);
-        header('Content-Type: application/json; charset=utf-8');
-        echo json_encode([
-            'success' => false,
-            'message' => 'Incident photo storage is not initialized. Apply migrations/001_create_incident_photos.sql to the Render PostgreSQL database.'
-        ]);
-        exit;
-    }
-
     $stmt = $pdo->prepare(
-        "SELECT mime_type, encode(photo_data, 'base64') AS photo_base64
-           FROM public.incident_photos
-          WHERE incident_id = :incident_id
-          LIMIT 1"
+        'SELECT photo_path FROM public.emergency_incidents WHERE incident_id = :incident_id LIMIT 1'
     );
     $stmt->execute([':incident_id' => $incidentId]);
-    $photo = $stmt->fetch(PDO::FETCH_ASSOC);
+    $photoPath = $stmt->fetchColumn();
 
-    if (!$photo || !isset($photo['photo_base64'])) {
+    if (!is_string($photoPath) || $photoPath === '') {
         http_response_code(404);
         header('Content-Type: application/json; charset=utf-8');
         echo json_encode(['success' => false, 'message' => 'No photo was found for this incident.']);
         exit;
     }
 
-    $bytes = base64_decode((string)$photo['photo_base64'], true);
-    if ($bytes === false) {
-        throw new RuntimeException('Stored photo data could not be decoded.');
+    $storageDirectory = rtrim((string)(getenv('INCIDENT_PHOTO_STORAGE_DIR') ?: ''), DIRECTORY_SEPARATOR);
+    if ($storageDirectory === '') {
+        throw new RuntimeException('INCIDENT_PHOTO_STORAGE_DIR is not configured.');
     }
 
-    header('Content-Type: ' . $photo['mime_type']);
-    header('Content-Length: ' . strlen($bytes));
+    // The database stores only a generated basename, never an arbitrary path.
+    $safeFilename = basename($photoPath);
+    if ($safeFilename !== $photoPath || !preg_match('/^incident-[0-9]+-[a-f0-9]{32}\\.(jpg|png|webp|gif)$/', $safeFilename)) {
+        throw new RuntimeException('Stored incident photo path is invalid.');
+    }
+
+    $fullPath = $storageDirectory . DIRECTORY_SEPARATOR . $safeFilename;
+    if (!is_file($fullPath) || !is_readable($fullPath)) {
+        http_response_code(404);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['success' => false, 'message' => 'The stored incident photo file is unavailable.']);
+        exit;
+    }
+
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $mime = $finfo->file($fullPath);
+    $allowedMimeTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+    if (!in_array($mime, $allowedMimeTypes, true)) {
+        throw new RuntimeException('Stored incident photo has an unsupported content type.');
+    }
+
+    $size = filesize($fullPath);
+    header('Content-Type: ' . $mime);
+    header('Content-Length: ' . (string)$size);
     header('Content-Disposition: inline; filename="incident-' . $incidentId . '"');
     header('X-Content-Type-Options: nosniff');
-    echo $bytes;
+    readfile($fullPath);
     exit;
 } catch (Throwable $e) {
     error_log('MDRRMO photo retrieval error: ' . $e->getMessage());

@@ -1,4 +1,3 @@
-
 <?php
 declare(strict_types=1);
 
@@ -98,7 +97,7 @@ try {
     |--------------------------------------------------------------------------
     */
 
-    require_once __DIR__ . '/../../../src/db_connection.php';
+    require_once __DIR__ . '/../../../src/db_connect.php';
 
     if (!function_exists('getDatabaseConnection')) {
         throw new RuntimeException(
@@ -170,6 +169,7 @@ try {
         'Road Accident',
         'Medical Emergency',
         'Storm/Typhoon',
+        'Typhoon / Severe Weather',
         'Earthquake',
         'Other'
     ];

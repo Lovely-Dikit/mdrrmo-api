@@ -16,6 +16,16 @@ COPY public/ /var/www/html/
 # Keep application/database code outside the public web directory
 COPY src/ /var/www/src/
 
+# Configure PHP multipart limits so the API can accept a 5 MiB image
+# plus multipart overhead. The application still enforces the exact 5 MiB cap.
+RUN printf '%s\\n' \
+   'file_uploads=On' \
+   'upload_max_filesize=6M' \
+   'post_max_size=7M' \
+   'max_file_uploads=5' \
+   'memory_limit=192M' \
+   > /usr/local/etc/php/conf.d/mdrrmo-uploads.ini
+
 # Set ownership for the application files
 RUN chown -R www-data:www-data /var/www/html /var/www/src
 

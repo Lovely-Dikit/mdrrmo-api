@@ -15,31 +15,34 @@ declare(strict_types=1);
  * - Photo metadata and retrieval path
  */
 
-header('Content-Type: application/json; charset=utf-8');
-
 /* =====================================================
    1. CORS CONFIGURATION
 ===================================================== */
 
-$allowedOrigins = [
-    'https://mdrrmo-constituents-zlnw.hatchable.site'
-];
-
-$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
-
-header('Vary: Origin');
-
-if (in_array($origin, $allowedOrigins, true)) {
-    header("Access-Control-Allow-Origin: {$origin}");
-}
-
+// This endpoint is public and does not use cookie credentials.
+header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
 header('Access-Control-Max-Age: 86400');
+header('Vary: Origin');
+header('X-Content-Type-Options: nosniff');
 
 /* =====================================================
-   2. JSON RESPONSE
+   2. HANDLE PREFLIGHT
 ===================================================== */
+
+$method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+
+if ($method === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+/* =====================================================
+   3. JSON RESPONSE
+===================================================== */
+
+header('Content-Type: application/json; charset=utf-8');
 
 function respond(int $status, array $data): never
 {
@@ -54,15 +57,10 @@ function respond(int $status, array $data): never
 }
 
 /* =====================================================
-   3. HANDLE PREFLIGHT
+   4. VALIDATE REQUEST METHOD
 ===================================================== */
 
-if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
-    http_response_code(204);
-    exit;
-}
-
-if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+if ($method !== 'POST') {
     header('Allow: POST, OPTIONS');
 
     respond(405, [
@@ -72,7 +70,7 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 }
 
 /* =====================================================
-   4. MAIN PROCESS
+   5. MAIN PROCESS
 ===================================================== */
 
 $pdo = null;
@@ -103,7 +101,7 @@ try {
     );
 
     /* =================================================
-       5. READ REQUEST DATA
+       6. READ REQUEST DATA
     ================================================= */
 
     $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
@@ -144,7 +142,7 @@ try {
     $accuracyRaw = $data['gps_accuracy'] ?? null;
 
     /* =================================================
-       6. VALIDATE EMERGENCY TYPE
+       7. VALIDATE EMERGENCY TYPE
     ================================================= */
 
     $allowedTypes = [
@@ -167,7 +165,7 @@ try {
     }
 
     /* =================================================
-       7. VALIDATE DESCRIPTION
+       8. VALIDATE DESCRIPTION
     ================================================= */
 
     if ($description === '') {
@@ -185,7 +183,7 @@ try {
     }
 
     /* =================================================
-       8. VALIDATE PERSONS AFFECTED
+       9. VALIDATE PERSONS AFFECTED
     ================================================= */
 
     if (
@@ -202,7 +200,7 @@ try {
     $personsAffected = (int)$personsRaw;
 
     /* =================================================
-       9. VALIDATE GPS COORDINATES
+       10. VALIDATE GPS COORDINATES
     ================================================= */
 
     if (
@@ -231,7 +229,7 @@ try {
     }
 
     /* =================================================
-       10. VALIDATE GPS ACCURACY
+       11. VALIDATE GPS ACCURACY
     ================================================= */
 
     $accuracy = null;
@@ -252,7 +250,7 @@ try {
     }
 
     /* =================================================
-       11. PROCESS OPTIONAL PHOTO
+       12. PROCESS OPTIONAL PHOTO
     ================================================= */
 
     $photoBytes = null;
@@ -350,7 +348,7 @@ try {
     }
 
     /* =================================================
-       12. INSERT INCIDENT INTO POSTGRESQL
+       13. INSERT INCIDENT INTO POSTGRESQL
     ================================================= */
 
     $pdo->beginTransaction();
@@ -427,7 +425,8 @@ try {
 
     $stmt->bindValue(
         ':gps_accuracy',
-        $accuracy
+        $accuracy,
+        $accuracy === null ? PDO::PARAM_NULL : PDO::PARAM_STR
     );
 
     $stmt->bindValue(
@@ -483,7 +482,7 @@ try {
     $incidentId = (int)$incident['incident_id'];
 
     /* =================================================
-       13. SAVE PHOTO RETRIEVAL PATH
+       14. SAVE PHOTO RETRIEVAL PATH
     ================================================= */
 
     if ($photoBytes !== null) {
@@ -503,13 +502,13 @@ try {
     }
 
     /* =================================================
-       14. COMMIT TRANSACTION
+       15. COMMIT TRANSACTION
     ================================================= */
 
     $pdo->commit();
 
     /* =================================================
-       15. SUCCESS RESPONSE
+       16. SUCCESS RESPONSE
     ================================================= */
 
     respond(201, [
@@ -532,7 +531,7 @@ try {
 } catch (Throwable $e) {
 
     /* =================================================
-       16. ERROR HANDLING
+       17. ERROR HANDLING
     ================================================= */
 
     if ($pdo instanceof PDO && $pdo->inTransaction()) {

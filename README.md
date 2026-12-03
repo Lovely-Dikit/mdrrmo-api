@@ -1,30 +1,33 @@
 # mdrrmo-emergency-api
 
-PHP API for the MDRRMO Emergency Reporting Module.
+PHP 8.3 / Apache API for the MDRRMO Emergency Reporting Module.
 
-## Durable incident photo storage
+## Incident photo uploads
 
-Incident images are stored as PostgreSQL `BYTEA` data in
-`public.incident_photos`, linked to `public.emergency_incidents.incident_id`.
-This uses the existing Render PostgreSQL database and does not depend on the
-container filesystem or a Render Persistent Disk.
+The create endpoint accepts an optional multipart file field named `photo`.
+It validates JPEG, PNG, WEBP, and GIF images up to 5 MiB. The image is saved
+on a Render Persistent Disk, and the generated filename is written to the
+existing `public.emergency_incidents.photo_path` column. No additional
+PostgreSQL table or column is required.
 
-Before deploying the photo-enabled API, apply
-`migrations/001_create_incident_photos.sql` to the same PostgreSQL database
-referenced by the Render service's `DATABASE_URL`. The migration creates a
-new table only; it does not update, delete, or recreate existing incident rows.
+The Render service must have a Persistent Disk mounted at:
 
-The upload endpoint accepts one optional file in the `photo` multipart field,
-limited to 5 MiB and validated by MIME sniffing as JPEG, PNG, WEBP, or GIF.
-Successful submissions include `incident_id`, `photo_url`, and `photo_path`.
-Retrieve an image with:
+```
+/var/data/incident-photos
+```
+
+The Dockerfile sets `INCIDENT_PHOTO_STORAGE_DIR=/var/data/incident-photos`.
+Attach the disk at that exact mount path in Render. Without the disk mount,
+photo uploads are rejected with HTTP 503; reports without photos continue to
+work normally.
+
+Successful submissions return `incident_id`, `photo_path`, and
+`photo_url`. Retrieve a photo using:
 
 ```
 GET /api/incidents/photo.php?incident_id=123
 ```
 
-Incident listings also include `photo_url` (null when no photo exists).
-
-The photo endpoint currently serves images publicly, consistent with the
-existing public incident-list API. Do not store sensitive or identifying
-photographs unless public access is approved by the MDRRMO.
+Incident list responses include `photo_path` and a `photo_url` when an
+incident has a stored photo. The photo endpoint currently serves images
+publicly; confirm that public access is approved for incident photographs.

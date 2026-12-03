@@ -26,8 +26,13 @@ RUN printf '%s\\n' \
    'memory_limit=192M' \
    > /usr/local/etc/php/conf.d/mdrrmo-uploads.ini
 
-# Set ownership for the application files
-RUN chown -R www-data:www-data /var/www/html /var/www/src
+# Render Persistent Disk mount path for incident photos.
+# In the Render dashboard, attach a disk at this exact path.
+ENV INCIDENT_PHOTO_STORAGE_DIR=/var/data/incident-photos
+RUN mkdir -p /var/data/incident-photos
+
+# Set ownership for the application files and photo directory.
+RUN chown -R www-data:www-data /var/www/html /var/www/src /var/data/incident-photos
 
 # Configure Apache to listen on Render's assigned port
 RUN printf '%s\n' \

@@ -284,61 +284,83 @@ try {
 
     /*
     |--------------------------------------------------------------------------
-    | OPTIONAL PHOTO VALIDATION
+    | OPTIONAL PHOTO VALIDATION AND SAFE BUFFERING
     |--------------------------------------------------------------------------
-    |
-    | Accepts JPEG, PNG, WEBP and GIF.
-    | Maximum file size: 5 MB.
-    |
-    | NOTE: This validates the photo but does not store it.
-    | Actual photo storage requires a storage implementation.
+    | Only JPEG, PNG, WEBP and GIF are accepted (maximum 5 MiB).
+    | PHP's upload temp file is read only as an upload buffer; durable storage
+    | is PostgreSQL BYTEA, written after the incident row receives its ID.
     |--------------------------------------------------------------------------
     */
 
+    $photoUpload = null;
+
     if (
         isset($_FILES['photo']) &&
-        $_FILES['photo']['error'] !== UPLOAD_ERR_NO_FILE
+        (int)($_FILES['photo']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE
     ) {
+        $uploadedPhoto = $_FILES['photo'];
 
-        if ($_FILES['photo']['error'] !== UPLOAD_ERR_OK) {
-
+        if ((int)($uploadedPhoto['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
             respond(422, [
                 'success' => false,
                 'message' => 'Photo upload failed. Please try again.'
             ]);
         }
 
-        if (
-            (int)$_FILES['photo']['size'] >
-            5 * 1024 * 1024
-        ) {
+        $temporaryPath = (string)($uploadedPhoto['tmp_name'] ?? '');
 
+        if ($temporaryPath === '' || !is_uploaded_file($temporaryPath)) {
             respond(422, [
                 'success' => false,
-                'message' => 'Photo must not exceed 5 MB.'
+                'message' => 'The uploaded photo could not be verified.'
+            ]);
+        }
+
+        $photoSize = (int)($uploadedPhoto['size'] ?? 0);
+
+        if ($photoSize < 1 || $photoSize > 5 * 1024 * 1024) {
+            respond(422, [
+                'success' => false,
+                'message' => 'Photo must be greater than 0 bytes and must not exceed 5 MB.'
             ]);
         }
 
         $finfo = new finfo(FILEINFO_MIME_TYPE);
+        $mime = $finfo->file($temporaryPath);
 
-        $mime = $finfo->file(
-            $_FILES['photo']['tmp_name']
-        );
-
-        $allowedMimes = [
-            'image/jpeg',
-            'image/png',
-            'image/webp',
-            'image/gif'
+        $mimeExtensions = [
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            'image/gif' => 'gif'
         ];
 
-        if (!in_array($mime, $allowedMimes, true)) {
-
+        if (!isset($mimeExtensions[$mime])) {
             respond(422, [
                 'success' => false,
                 'message' => 'Only JPEG, PNG, WEBP and GIF images are allowed.'
             ]);
         }
+
+        $photoBytes = file_get_contents($temporaryPath);
+
+        if ($photoBytes === false || strlen($photoBytes) !== $photoSize) {
+            respond(422, [
+                'success' => false,
+                'message' => 'The uploaded photo could not be read completely.'
+            ]);
+        }
+
+        $originalFilename = basename((string)($uploadedPhoto['name'] ?? 'incident-photo'));
+        $originalFilename = preg_replace('/[\\x00-\\x1F\\x7F]/u', '', $originalFilename) ?: 'incident-photo';
+
+        $photoUpload = [
+            'bytes' => $photoBytes,
+            'mime_type' => $mime,
+            'extension' => $mimeExtensions[$mime],
+            'original_filename' => mb_substr($originalFilename, 0, 255),
+            'file_size' => $photoSize
+        ];
     }
 
     /*
@@ -351,16 +373,11 @@ try {
 
     /*
     |--------------------------------------------------------------------------
-    | INSERT EMERGENCY INCIDENT
-    |--------------------------------------------------------------------------
-    |
-    | Uses the existing emergency_incidents table.
-    |
-    | PostGIS:
-    | ST_MakePoint(longitude, latitude)
-    | SRID: 4326 (WGS84)
+    | INSERT INCIDENT AND OPTIONAL PHOTO ATOMICALLY
     |--------------------------------------------------------------------------
     */
+
+    $pdo->beginTransaction();
 
     $sql = "
         INSERT INTO public.emergency_incidents (
@@ -381,10 +398,7 @@ try {
             :longitude,
             :gps_accuracy,
             ST_SetSRID(
-                ST_MakePoint(
-                    :geom_longitude,
-                    :geom_latitude
-                ),
+                ST_MakePoint(:geom_longitude, :geom_latitude),
                 4326
             ),
             :description,
@@ -397,41 +411,81 @@ try {
     ";
 
     $stmt = $pdo->prepare($sql);
-
     $stmt->execute([
-
         ':emergency_type' => $emergencyType,
-
         ':latitude' => $latitude,
-
         ':longitude' => $longitude,
-
         ':gps_accuracy' => $accuracy,
-
         ':geom_longitude' => $longitude,
-
         ':geom_latitude' => $latitude,
-
         ':description' => $description,
-
         ':persons_affected' => $personsAffected
-
     ]);
-
-    /*
-    |--------------------------------------------------------------------------
-    | VERIFY INSERTION
-    |--------------------------------------------------------------------------
-    */
 
     $incident = $stmt->fetch(PDO::FETCH_ASSOC);
 
     if (!$incident) {
-
-        throw new RuntimeException(
-            'Database did not return the incident record.'
-        );
+        throw new RuntimeException('Database did not return the incident record.');
     }
+
+    $incidentId = (int)$incident['incident_id'];
+    $photoUrl = null;
+    $photoPath = null;
+
+    if ($photoUpload !== null) {
+        $photoTableExists = $pdo
+            ->query("SELECT to_regclass('public.incident_photos') IS NOT NULL")
+            ->fetchColumn();
+
+        if (!$photoTableExists) {
+            throw new RuntimeException(
+                'Photo storage is not initialized. Apply migrations/001_create_incident_photos.sql before accepting photo uploads.'
+            );
+        }
+
+        // Random 128-bit suffix plus a database UNIQUE constraint prevents collisions.
+        $photoPath = sprintf(
+            'incident-%d-%s.%s',
+            $incidentId,
+            bin2hex(random_bytes(16)),
+            $photoUpload['extension']
+        );
+
+        $photoInsert = $pdo->prepare("
+            INSERT INTO public.incident_photos (
+                incident_id,
+                storage_key,
+                mime_type,
+                original_filename,
+                file_size,
+                photo_data,
+                created_at
+            )
+            VALUES (
+                :incident_id,
+                :storage_key,
+                :mime_type,
+                :original_filename,
+                :file_size,
+                decode(:photo_base64, 'base64'),
+                CURRENT_TIMESTAMP
+            )
+        ");
+
+        $photoInsert->execute([
+            ':incident_id' => $incidentId,
+            ':storage_key' => $photoPath,
+            ':mime_type' => $photoUpload['mime_type'],
+            ':original_filename' => $photoUpload['original_filename'],
+            ':file_size' => $photoUpload['file_size'],
+            ':photo_base64' => base64_encode($photoUpload['bytes'])
+        ]);
+
+        $photoUrl = 'https://mdrrmo-api-w643.onrender.com/api/incidents/photo.php?incident_id='
+            . rawurlencode((string)$incidentId);
+    }
+
+    $pdo->commit();
 
     /*
     |--------------------------------------------------------------------------
@@ -442,11 +496,17 @@ try {
     respond(201, [
         'success' => true,
         'message' => 'Emergency report submitted successfully.',
-        'incident_id' => (int)$incident['incident_id'],
-        'reported_at' => $incident['reported_at']
+        'incident_id' => $incidentId,
+        'reported_at' => $incident['reported_at'],
+        'photo_url' => $photoUrl,
+        'photo_path' => $photoPath
     ]);
 
 } catch (Throwable $e) {
+
+    if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
 
     /*
     |--------------------------------------------------------------------------

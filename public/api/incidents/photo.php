@@ -36,6 +36,20 @@ try {
     require_once __DIR__ . '/../../../src/db_connect.php';
     $pdo = getDatabaseConnection();
 
+    $storageReady = $pdo
+        ->query("SELECT to_regclass('public.incident_photos') IS NOT NULL")
+        ->fetchColumn();
+
+    if (!$storageReady) {
+        http_response_code(503);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode([
+            'success' => false,
+            'message' => 'Incident photo storage is not initialized. Apply migrations/001_create_incident_photos.sql to the Render PostgreSQL database.'
+        ]);
+        exit;
+    }
+
     $stmt = $pdo->prepare(
         "SELECT mime_type, encode(photo_data, 'base64') AS photo_base64
            FROM public.incident_photos

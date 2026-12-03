@@ -36,24 +36,6 @@ try {
     require_once __DIR__ . '/../../../src/db_connect.php';
     $pdo = getDatabaseConnection();
 
-    // Keep existing incident listing available before the additive photo migration runs.
-    $photoTableExists = $pdo
-        ->query("SELECT to_regclass('public.incident_photos') IS NOT NULL")
-        ->fetchColumn();
-
-    if ($photoTableExists) {
-        $photoSelect = ",
-            CASE
-                WHEN p.incident_id IS NULL THEN NULL
-                ELSE 'https://mdrrmo-api-w643.onrender.com/api/incidents/photo.php?incident_id='
-                     || i.incident_id::text
-            END AS photo_url";
-        $photoJoin = " LEFT JOIN public.incident_photos p ON p.incident_id = i.incident_id";
-    } else {
-        $photoSelect = ", NULL::text AS photo_url";
-        $photoJoin = "";
-    }
-
     $sql = "
         SELECT
             i.incident_id,
@@ -64,10 +46,14 @@ try {
             i.longitude,
             i.gps_accuracy,
             i.status,
-            i.reported_at
-            $photoSelect
+            i.reported_at,
+            i.photo_path,
+            CASE
+                WHEN i.photo_path IS NULL OR i.photo_path = '' THEN NULL
+                ELSE 'https://mdrrmo-api-w643.onrender.com/api/incidents/photo.php?incident_id='
+                     || i.incident_id::text
+            END AS photo_url
         FROM public.emergency_incidents i
-        $photoJoin
         WHERE 1 = 1
     ";
 

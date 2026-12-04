@@ -97,6 +97,159 @@ function supabaseObjectUrl(
         '/storage/v1/object/' . $encodedBucket . '/' . $encodedPath;
 }
 
+/**
+ * Retrieve the authoritative 37-barangay Malitbog boundary dataset.
+ * Fail closed: if the boundary service is unavailable, do not accept a report
+ * whose municipality cannot be verified server-side.
+ */
+function fetchMalitbogBoundaryFeatures(): array
+{
+    $url = 'https://mdrrmo-api-w643.onrender.com/gis/malitbog_barangays.geojson';
+    $context = stream_context_create([
+        'http' => [
+            'method' => 'GET',
+            'header' => "Accept: application/geo+json, application/json\r\n",
+            'timeout' => 10,
+            'ignore_errors' => true
+        ]
+    ]);
+
+    $body = @file_get_contents($url, false, $context);
+    $statusCode = 0;
+    foreach (($http_response_header ?? []) as $line) {
+        if (preg_match('/^HTTP\/\S+\s+(\d{3})/', $line, $matches)) {
+            $statusCode = (int)$matches[1];
+        }
+    }
+
+    if ($body === false || $statusCode < 200 || $statusCode >= 300) {
+        throw new RuntimeException('Malitbog barangay boundary service is unavailable.');
+    }
+
+    $geojson = json_decode($body, true);
+    $features = $geojson['features'] ?? null;
+    if (
+        !is_array($geojson) ||
+        ($geojson['type'] ?? null) !== 'FeatureCollection' ||
+        !is_array($features) ||
+        count($features) !== 37
+    ) {
+        throw new RuntimeException('The Malitbog boundary dataset is incomplete or invalid.');
+    }
+
+    $names = [];
+    foreach ($features as $feature) {
+        $properties = $feature['properties'] ?? [];
+        $geometry = $feature['geometry'] ?? [];
+        $name = trim((string)($properties['NAME_3'] ?? ''));
+
+        if (
+            ($properties['NAME_2'] ?? null) !== 'Malitbog' ||
+            ($properties['NAME_1'] ?? null) !== 'Southern Leyte' ||
+            ($properties['NAME_0'] ?? null) !== 'Philippines' ||
+            $name === '' ||
+            isset($names[$name]) ||
+            !in_array($geometry['type'] ?? '', ['Polygon', 'MultiPolygon'], true)
+        ) {
+            throw new RuntimeException('The Malitbog boundary dataset failed feature validation.');
+        }
+        $names[$name] = true;
+    }
+
+    if (count($names) !== 37) {
+        throw new RuntimeException('The Malitbog boundary dataset does not contain 37 unique barangays.');
+    }
+
+    return $features;
+}
+
+function pointOnBoundarySegment(float $x, float $y, array $a, array $b): bool
+{
+    if (!isset($a[0], $a[1], $b[0], $b[1])) return false;
+    $cross = ($x - (float)$a[0]) * ((float)$b[1] - (float)$a[1])
+        - ($y - (float)$a[1]) * ((float)$b[0] - (float)$a[0]);
+    $tolerance = 1.0e-10;
+    if (abs($cross) > $tolerance) return false;
+
+    $dot = ($x - (float)$a[0]) * ((float)$b[0] - (float)$a[0])
+        + ($y - (float)$a[1]) * ((float)$b[1] - (float)$a[1]);
+    $lengthSquared = (((float)$b[0] - (float)$a[0]) ** 2)
+        + (((float)$b[1] - (float)$a[1]) ** 2);
+
+    return $dot >= -$tolerance && $dot <= $lengthSquared + $tolerance;
+}
+
+function pointInBoundaryRing(float $x, float $y, array $ring): bool
+{
+    if (count($ring) < 4) return false;
+
+    $inside = false;
+    $count = count($ring);
+    for ($i = 0, $j = $count - 1; $i < $count; $j = $i++) {
+        $a = $ring[$i];
+        $b = $ring[$j];
+        if (!is_array($a) || !is_array($b) || !isset($a[0], $a[1], $b[0], $b[1])) {
+            continue;
+        }
+
+        if (pointOnBoundarySegment($x, $y, $a, $b)) return true;
+
+        $ay = (float)$a[1];
+        $by = (float)$b[1];
+        if (($ay > $y) !== ($by > $y)) {
+            $intersectionX = (((float)$b[0] - (float)$a[0]) * ($y - $ay) / ($by - $ay))
+                + (float)$a[0];
+            if ($x < $intersectionX) $inside = !$inside;
+        }
+    }
+
+    return $inside;
+}
+
+function pointInBoundaryPolygon(float $x, float $y, array $rings): bool
+{
+    if (!$rings || !is_array($rings[0]) || !pointInBoundaryRing($x, $y, $rings[0])) {
+        return false;
+    }
+
+    foreach (array_slice($rings, 1) as $hole) {
+        if (is_array($hole) && pointInBoundaryRing($x, $y, $hole)) return false;
+    }
+
+    return true;
+}
+
+function pointInMalitbogGeometry(float $longitude, float $latitude, array $geometry): bool
+{
+    $type = $geometry['type'] ?? '';
+    $coordinates = $geometry['coordinates'] ?? null;
+
+    if ($type === 'Polygon' && is_array($coordinates)) {
+        return pointInBoundaryPolygon($longitude, $latitude, $coordinates);
+    }
+
+    if ($type === 'MultiPolygon' && is_array($coordinates)) {
+        foreach ($coordinates as $polygon) {
+            if (is_array($polygon) && pointInBoundaryPolygon($longitude, $latitude, $polygon)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+function countMalitbogBarangayMatches(float $latitude, float $longitude): int
+{
+    $matches = 0;
+    foreach (fetchMalitbogBoundaryFeatures() as $feature) {
+        if (pointInMalitbogGeometry($longitude, $latitude, $feature['geometry'] ?? [])) {
+            $matches++;
+        }
+    }
+    return $matches;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(204);
     exit;
@@ -226,6 +379,30 @@ try {
         ]);
     }
 
+    try {
+        $barangayMatches = countMalitbogBarangayMatches($latitude, $longitude);
+    } catch (Throwable $boundaryError) {
+        error_log('MDRRMO boundary validation unavailable: ' . $boundaryError->getMessage());
+        respond(503, [
+            'success' => false,
+            'message' => 'Malitbog barangay boundaries could not be verified. Please try again shortly.'
+        ]);
+    }
+
+    if ($barangayMatches === 0) {
+        respond(422, [
+            'success' => false,
+            'message' => 'The actual incident pin must be inside one of Malitbog\'s 37 official barangays.'
+        ]);
+    }
+
+    if ($barangayMatches > 1) {
+        respond(422, [
+            'success' => false,
+            'message' => 'The incident pin is on an unclear barangay boundary. Move it slightly inside the correct barangay.'
+        ]);
+    }
+
     $accuracy = null;
     if ($accuracyRaw !== null && $accuracyRaw !== '') {
         if (!is_numeric($accuracyRaw) || (float)$accuracyRaw < 0) {
@@ -282,7 +459,8 @@ try {
         $mimeExtensions = [
             'image/jpeg' => 'jpg',
             'image/png' => 'png',
-            'image/webp' => 'webp'
+            'image/webp' => 'webp',
+            'image/gif' => 'gif'
         ];
 
         if (!isset($mimeExtensions[$mime])) {

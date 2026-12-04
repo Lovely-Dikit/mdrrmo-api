@@ -474,7 +474,7 @@ try {
         if (!isset($mimeExtensions[$mime])) {
             respond(422, [
                 'success' => false,
-                'message' => 'Only JPEG, PNG, and WEBP images are allowed.'
+                'message' => 'Only JPEG, PNG, WEBP, and GIF images are allowed.'
             ]);
         }
 

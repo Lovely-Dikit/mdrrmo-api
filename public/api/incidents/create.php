@@ -3,32 +3,23 @@ declare(strict_types=1);
 
 /**
  * MDRRMO Emergency Reporting API
- * Endpoint: POST /api/incidents/create.php
+ * POST /api/incidents/create.php
  *
- * Features:
- * - CORS support for Hatchable website
- * - OPTIONS preflight handling
- * - JSON and FormData support
- * - GPS coordinate validation
- * - Optional photo validation
- * - PostgreSQL database insertion
- * - PostGIS geometry generation
+ * Required Render environment variables:
+ * SUPABASE_URL
+ * SUPABASE_SERVICE_ROLE_KEY
+ * SUPABASE_STORAGE_BUCKET=incident-photos
+ *
+ * The service-role key is server-side only. Never expose it in site.js.
  */
 
 header('Content-Type: application/json; charset=utf-8');
-
-/*
-|--------------------------------------------------------------------------
-| CORS CONFIGURATION
-|--------------------------------------------------------------------------
-*/
 
 $allowedOrigins = [
     'https://mdrrmo-constituents-zlnw.hatchable.site'
 ];
 
 $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
-
 if (in_array($origin, $allowedOrigins, true)) {
     header('Access-Control-Allow-Origin: ' . $origin);
     header('Vary: Origin');
@@ -38,71 +29,103 @@ header('Access-Control-Allow-Methods: POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
 header('Access-Control-Max-Age: 86400');
 
-/*
-|--------------------------------------------------------------------------
-| JSON RESPONSE FUNCTION
-|--------------------------------------------------------------------------
-*/
-
 function respond(int $status, array $data): never
 {
     http_response_code($status);
-
-    echo json_encode(
-        $data,
-        JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
-    );
-
+    echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     exit;
 }
 
-/*
-|--------------------------------------------------------------------------
-| HANDLE CORS PREFLIGHT
-|--------------------------------------------------------------------------
-*/
+/**
+ * Supabase Storage REST request using PHP streams (no cURL extension needed).
+ */
+function supabaseStorageRequest(
+    string $method,
+    string $url,
+    string $serviceRoleKey,
+    ?string $body = null,
+    ?string $contentType = null
+): array {
+    $headers = [
+        'apikey: ' . $serviceRoleKey,
+        'Authorization: Bearer ' . $serviceRoleKey,
+        'Accept: application/json'
+    ];
+
+    if ($contentType !== null) {
+        $headers[] = 'Content-Type: ' . $contentType;
+    }
+    if ($method === 'POST') {
+        $headers[] = 'x-upsert: false';
+    }
+
+    $context = stream_context_create([
+        'http' => [
+            'method' => $method,
+            'header' => implode("\r\n", $headers),
+            'content' => $body ?? '',
+            'timeout' => 30,
+            'ignore_errors' => true
+        ]
+    ]);
+
+    $responseBody = @file_get_contents($url, false, $context);
+    $responseHeaders = $http_response_header ?? [];
+    $statusCode = 0;
+
+    foreach ($responseHeaders as $responseHeader) {
+        if (preg_match('/^HTTP\/\S+\s+(\d{3})/', $responseHeader, $matches)) {
+            $statusCode = (int)$matches[1];
+        }
+    }
+
+    return [
+        'status' => $statusCode,
+        'body' => $responseBody === false ? '' : $responseBody
+    ];
+}
+
+function supabaseObjectUrl(
+    string $supabaseUrl,
+    string $bucket,
+    string $objectPath
+): string {
+    $encodedBucket = rawurlencode($bucket);
+    $encodedPath = implode('/', array_map('rawurlencode', explode('/', $objectPath)));
+
+    return rtrim($supabaseUrl, '/') .
+        '/storage/v1/object/' . $encodedBucket . '/' . $encodedPath;
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(204);
     exit;
 }
 
-/*
-|--------------------------------------------------------------------------
-| ALLOW POST ONLY
-|--------------------------------------------------------------------------
-*/
-
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-
     header('Allow: POST, OPTIONS');
-
     respond(405, [
         'success' => false,
         'message' => 'Use POST to submit an emergency report.'
     ]);
 }
 
-/*
-|--------------------------------------------------------------------------
-| MAIN PROCESS
-|--------------------------------------------------------------------------
-*/
+$pdo = null;
+$uploadedStorageObjectPath = null;
+$supabaseUrl = null;
+$supabaseServiceRoleKey = null;
+$supabaseBucket = null;
 
 try {
-
     /*
     |--------------------------------------------------------------------------
     | DATABASE CONNECTION
     |--------------------------------------------------------------------------
     */
-
     require_once __DIR__ . '/../../../src/db_connect.php';
 
     if (!function_exists('getDatabaseConnection')) {
-        throw new RuntimeException(
-            'Database connection helper was not loaded.'
-        );
+        throw new RuntimeException('Database connection helper was not loaded.');
     }
 
     /*
@@ -110,57 +133,33 @@ try {
     | READ JSON OR FORMDATA
     |--------------------------------------------------------------------------
     */
-
     $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
 
     if (stripos($contentType, 'application/json') !== false) {
-
         $rawInput = file_get_contents('php://input');
-
         $data = json_decode($rawInput ?: '', true);
 
-        if (
-            !is_array($data) ||
-            json_last_error() !== JSON_ERROR_NONE
-        ) {
+        if (!is_array($data) || json_last_error() !== JSON_ERROR_NONE) {
             respond(400, [
                 'success' => false,
                 'message' => 'Invalid JSON request.'
             ]);
         }
-
     } else {
-
         $data = $_POST;
     }
 
     /*
     |--------------------------------------------------------------------------
-    | READ FORM VALUES
+    | READ AND VALIDATE REPORT FIELDS
     |--------------------------------------------------------------------------
     */
-
-    $emergencyType = trim(
-        (string)($data['emergency_type'] ?? '')
-    );
-
-    $description = trim(
-        (string)($data['description'] ?? '')
-    );
-
+    $emergencyType = trim((string)($data['emergency_type'] ?? ''));
+    $description = trim((string)($data['description'] ?? ''));
     $personsRaw = $data['persons_affected'] ?? null;
-
     $latitudeRaw = $data['latitude'] ?? null;
-
     $longitudeRaw = $data['longitude'] ?? null;
-
     $accuracyRaw = $data['gps_accuracy'] ?? null;
-
-    /*
-    |--------------------------------------------------------------------------
-    | VALIDATE EMERGENCY TYPE
-    |--------------------------------------------------------------------------
-    */
 
     $allowedTypes = [
         'Flood',
@@ -175,21 +174,13 @@ try {
     ];
 
     if (!in_array($emergencyType, $allowedTypes, true)) {
-
         respond(422, [
             'success' => false,
             'message' => 'Please select a valid emergency type.'
         ]);
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | VALIDATE DESCRIPTION
-    |--------------------------------------------------------------------------
-    */
-
     if ($description === '') {
-
         respond(422, [
             'success' => false,
             'message' => 'Please describe the emergency.'
@@ -197,44 +188,25 @@ try {
     }
 
     if (strlen($description) > 5000) {
-
         respond(422, [
             'success' => false,
             'message' => 'Description must not exceed 5000 characters.'
         ]);
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | VALIDATE PERSONS AFFECTED
-    |--------------------------------------------------------------------------
-    */
-
     if (
         $personsRaw === null ||
         filter_var($personsRaw, FILTER_VALIDATE_INT) === false ||
         (int)$personsRaw < 0
     ) {
-
         respond(422, [
             'success' => false,
             'message' => 'Enter a valid number of persons affected.'
         ]);
     }
-
     $personsAffected = (int)$personsRaw;
 
-    /*
-    |--------------------------------------------------------------------------
-    | VALIDATE GPS COORDINATES
-    |--------------------------------------------------------------------------
-    */
-
-    if (
-        !is_numeric($latitudeRaw) ||
-        !is_numeric($longitudeRaw)
-    ) {
-
+    if (!is_numeric($latitudeRaw) || !is_numeric($longitudeRaw)) {
         respond(422, [
             'success' => false,
             'message' => 'Valid GPS latitude and longitude are required.'
@@ -242,56 +214,37 @@ try {
     }
 
     $latitude = (float)$latitudeRaw;
-
     $longitude = (float)$longitudeRaw;
 
     if (
-        $latitude < -90 ||
-        $latitude > 90 ||
-        $longitude < -180 ||
-        $longitude > 180
+        $latitude < -90 || $latitude > 90 ||
+        $longitude < -180 || $longitude > 180
     ) {
-
         respond(422, [
             'success' => false,
             'message' => 'GPS coordinates are outside the valid range.'
         ]);
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | VALIDATE GPS ACCURACY
-    |--------------------------------------------------------------------------
-    */
-
     $accuracy = null;
-
     if ($accuracyRaw !== null && $accuracyRaw !== '') {
-
-        if (
-            !is_numeric($accuracyRaw) ||
-            (float)$accuracyRaw < 0
-        ) {
-
+        if (!is_numeric($accuracyRaw) || (float)$accuracyRaw < 0) {
             respond(422, [
                 'success' => false,
                 'message' => 'GPS accuracy must be a non-negative number.'
             ]);
         }
-
         $accuracy = (float)$accuracyRaw;
     }
 
     /*
     |--------------------------------------------------------------------------
-    | OPTIONAL PHOTO VALIDATION AND SAFE BUFFERING
+    | VALIDATE OPTIONAL PHOTO
     |--------------------------------------------------------------------------
-    | Only JPEG, PNG, WEBP and GIF are accepted (maximum 5 MiB).
-    | PHP's upload temp file is read only as an upload buffer; durable storage
-    | is PostgreSQL BYTEA, written after the incident row receives its ID.
+    | The frontend must send the file using FormData key "photo".
+    | Accepted MIME types: JPEG, PNG, WEBP. Maximum: 5 MiB.
     |--------------------------------------------------------------------------
     */
-
     $photoUpload = null;
 
     if (
@@ -308,7 +261,6 @@ try {
         }
 
         $temporaryPath = (string)($uploadedPhoto['tmp_name'] ?? '');
-
         if ($temporaryPath === '' || !is_uploaded_file($temporaryPath)) {
             respond(422, [
                 'success' => false,
@@ -317,7 +269,6 @@ try {
         }
 
         $photoSize = (int)($uploadedPhoto['size'] ?? 0);
-
         if ($photoSize < 1 || $photoSize > 5 * 1024 * 1024) {
             respond(422, [
                 'success' => false,
@@ -331,19 +282,17 @@ try {
         $mimeExtensions = [
             'image/jpeg' => 'jpg',
             'image/png' => 'png',
-            'image/webp' => 'webp',
-            'image/gif' => 'gif'
+            'image/webp' => 'webp'
         ];
 
         if (!isset($mimeExtensions[$mime])) {
             respond(422, [
                 'success' => false,
-                'message' => 'Only JPEG, PNG, WEBP and GIF images are allowed.'
+                'message' => 'Only JPEG, PNG, and WEBP images are allowed.'
             ]);
         }
 
         $photoBytes = file_get_contents($temporaryPath);
-
         if ($photoBytes === false || strlen($photoBytes) !== $photoSize) {
             respond(422, [
                 'success' => false,
@@ -351,35 +300,40 @@ try {
             ]);
         }
 
-        $originalFilename = basename((string)($uploadedPhoto['name'] ?? 'incident-photo'));
-        $originalFilename = preg_replace('/[\\x00-\\x1F\\x7F]/u', '', $originalFilename) ?: 'incident-photo';
-
         $photoUpload = [
             'bytes' => $photoBytes,
             'mime_type' => $mime,
-            'extension' => $mimeExtensions[$mime],
-            'original_filename' => substr($originalFilename, 0, 255),
-            'file_size' => $photoSize
+            'extension' => $mimeExtensions[$mime]
         ];
     }
 
-    // Photos must be written to a configured persistent Render disk, never
-    // to the container's ephemeral filesystem.
-    $photoStorageDirectory = null;
+    /*
+    |--------------------------------------------------------------------------
+    | READ SUPABASE SETTINGS FROM RENDER
+    |--------------------------------------------------------------------------
+    */
+    $photoStorageError = null;
+
     if ($photoUpload !== null) {
-        $configuredStorageDirectory = trim((string)(getenv('INCIDENT_PHOTO_STORAGE_DIR') ?: ''));
-        if ($configuredStorageDirectory === '') {
-            respond(503, [
-                'success' => false,
-                'message' => 'Photo storage is not configured. Attach a Render Persistent Disk and set INCIDENT_PHOTO_STORAGE_DIR.'
-            ]);
-        }
-        $photoStorageDirectory = rtrim($configuredStorageDirectory, DIRECTORY_SEPARATOR);
-        if (!is_dir($photoStorageDirectory) || !is_writable($photoStorageDirectory)) {
-            respond(503, [
-                'success' => false,
-                'message' => 'The configured incident photo storage directory does not exist or is not writable.'
-            ]);
+        $supabaseUrl = rtrim(trim((string)(getenv('SUPABASE_URL') ?: '')), '/');
+        $supabaseServiceRoleKey = trim(
+            (string)(getenv('SUPABASE_SERVICE_ROLE_KEY') ?: '')
+        );
+        $supabaseBucket = trim(
+            (string)(getenv('SUPABASE_STORAGE_BUCKET') ?: '')
+        );
+
+        if (
+            $supabaseUrl === '' ||
+            $supabaseServiceRoleKey === '' ||
+            $supabaseBucket === ''
+        ) {
+            $photoStorageError = 'Supabase Storage is not fully configured on the server.';
+        } elseif (
+            filter_var($supabaseUrl, FILTER_VALIDATE_URL) === false ||
+            stripos($supabaseUrl, 'https://') !== 0
+        ) {
+            $photoStorageError = 'The Supabase project URL is invalid.';
         }
     }
 
@@ -388,15 +342,13 @@ try {
     | CONNECT TO POSTGRESQL
     |--------------------------------------------------------------------------
     */
-
     $pdo = getDatabaseConnection();
 
     /*
     |--------------------------------------------------------------------------
-    | INSERT INCIDENT AND OPTIONAL PHOTO ATOMICALLY
+    | INSERT INCIDENT
     |--------------------------------------------------------------------------
     */
-
     $pdo->beginTransaction();
 
     $sql = "
@@ -443,62 +395,101 @@ try {
     ]);
 
     $incident = $stmt->fetch(PDO::FETCH_ASSOC);
-
     if (!$incident) {
         throw new RuntimeException('Database did not return the incident record.');
     }
 
     $incidentId = (int)$incident['incident_id'];
-    $photoUrl = null;
     $photoPath = null;
-    $createdPhotoFile = null;
+    $photoUploaded = false;
 
-    if ($photoUpload !== null) {
-        // A cryptographically random suffix avoids filename collisions.
+    /*
+    |--------------------------------------------------------------------------
+    | UPLOAD PHOTO TO SUPABASE STORAGE
+    |--------------------------------------------------------------------------
+    | If Storage upload fails, preserve the emergency report and return a
+    | photo warning to the frontend. Do not write a fake/local photo_path.
+    |--------------------------------------------------------------------------
+    */
+    if ($photoUpload !== null && $photoStorageError === null) {
         $photoPath = sprintf(
-            'incident-%d-%s.%s',
+            'incidents/%d/%s.%s',
             $incidentId,
             bin2hex(random_bytes(16)),
             $photoUpload['extension']
         );
-        $createdPhotoFile = $photoStorageDirectory . DIRECTORY_SEPARATOR . $photoPath;
 
-        // Exclusive creation fails safely if a filename ever collides.
-        $photoHandle = @fopen($createdPhotoFile, 'xb');
-        if ($photoHandle === false) {
-            throw new RuntimeException('Could not create a unique incident photo file on persistent storage.');
-        }
+        $objectUrl = supabaseObjectUrl(
+            $supabaseUrl,
+            $supabaseBucket,
+            $photoPath
+        );
 
         try {
-            $written = fwrite($photoHandle, $photoUpload['bytes']);
-            if ($written !== strlen($photoUpload['bytes'])) {
-                throw new RuntimeException('The incident photo could not be written completely.');
-            }
-            if (!fflush($photoHandle)) {
-                throw new RuntimeException('The incident photo could not be flushed to persistent storage.');
-            }
-        } finally {
-            fclose($photoHandle);
-        }
+            $storageResponse = supabaseStorageRequest(
+                'POST',
+                $objectUrl,
+                $supabaseServiceRoleKey,
+                $photoUpload['bytes'],
+                $photoUpload['mime_type']
+            );
 
-        // Use only the existing photo_path column in emergency_incidents.
+            if ($storageResponse['status'] >= 200 && $storageResponse['status'] < 300) {
+                $photoUploaded = true;
+            } else {
+                $storageDetails = json_decode($storageResponse['body'], true);
+                $storageMessage = is_array($storageDetails)
+                    ? (string)($storageDetails['message'] ?? $storageDetails['error'] ?? '')
+                    : '';
+
+                error_log(
+                    'MDRRMO Supabase Storage upload failed. HTTP ' .
+                    $storageResponse['status'] . '. ' .
+                    substr($storageMessage, 0, 500)
+                );
+
+                $photoStorageError =
+                    'The emergency report was saved, but the photo could not be uploaded to Supabase Storage.';
+                $photoPath = null;
+            }
+        } catch (Throwable $storageException) {
+            error_log(
+                'MDRRMO Supabase Storage exception: ' .
+                get_class($storageException) . ': ' .
+                $storageException->getMessage()
+            );
+
+            $photoStorageError =
+                'The emergency report was saved, but the photo upload could not be completed.';
+            $photoPath = null;
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | SAVE OBJECT PATH IN THE EXISTING photo_path COLUMN
+    |--------------------------------------------------------------------------
+    */
+    if ($photoUploaded && $photoPath !== null) {
         $photoUpdate = $pdo->prepare(
             'UPDATE public.emergency_incidents
                 SET photo_path = :photo_path,
                     updated_at = CURRENT_TIMESTAMP
               WHERE incident_id = :incident_id'
         );
+
         $photoUpdate->execute([
             ':photo_path' => $photoPath,
             ':incident_id' => $incidentId
         ]);
 
         if ($photoUpdate->rowCount() !== 1) {
-            throw new RuntimeException('The incident photo path could not be linked to its incident record.');
+            throw new RuntimeException(
+                'The Supabase photo path could not be linked to its incident record.'
+            );
         }
 
-        $photoUrl = 'https://mdrrmo-api-w643.onrender.com/api/incidents/photo.php?incident_id='
-            . rawurlencode((string)$incidentId);
+        $uploadedStorageObjectPath = $photoPath;
     }
 
     $pdo->commit();
@@ -507,32 +498,72 @@ try {
     |--------------------------------------------------------------------------
     | SUCCESS RESPONSE
     |--------------------------------------------------------------------------
+    | photo_url remains null because the bucket is private. photo_path is
+    | the Supabase object path, not a public URL.
+    |--------------------------------------------------------------------------
     */
-
-    respond(201, [
+    $response = [
         'success' => true,
         'message' => 'Emergency report submitted successfully.',
         'incident_id' => $incidentId,
         'reported_at' => $incident['reported_at'],
-        'photo_url' => $photoUrl,
+        'photo_uploaded' => $photoUploaded,
+        'photo_url' => null,
         'photo_path' => $photoPath
-    ]);
+    ];
 
-} catch (Throwable $e) {
-
-    if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
-        $pdo->rollBack();
+    if ($photoUpload !== null && !$photoUploaded) {
+        $response['photo_error'] = $photoStorageError
+            ?? 'The report was saved, but the photo was not uploaded.';
+        $response['message'] =
+            'Emergency report submitted, but the photo could not be uploaded.';
     }
 
-    if (isset($createdPhotoFile) && is_string($createdPhotoFile) && is_file($createdPhotoFile)) {
-        @unlink($createdPhotoFile);
+    respond(201, $response);
+
+} catch (Throwable $e) {
+    if ($pdo instanceof PDO && $pdo->inTransaction()) {
+        $pdo->rollBack();
     }
 
     /*
     |--------------------------------------------------------------------------
-    | ERROR LOGGING
+    | CLEAN UP STORAGE OBJECT IF DATABASE LINKING/COMMIT FAILED
     |--------------------------------------------------------------------------
     */
+    if (
+        is_string($uploadedStorageObjectPath) &&
+        $uploadedStorageObjectPath !== '' &&
+        is_string($supabaseUrl) &&
+        is_string($supabaseServiceRoleKey) &&
+        is_string($supabaseBucket)
+    ) {
+        try {
+            $deleteUrl = supabaseObjectUrl(
+                $supabaseUrl,
+                $supabaseBucket,
+                $uploadedStorageObjectPath
+            );
+
+            $deleteResponse = supabaseStorageRequest(
+                'DELETE',
+                $deleteUrl,
+                $supabaseServiceRoleKey
+            );
+
+            if ($deleteResponse['status'] < 200 || $deleteResponse['status'] >= 300) {
+                error_log(
+                    'MDRRMO cleanup warning: could not remove orphaned Supabase object. HTTP ' .
+                    $deleteResponse['status']
+                );
+            }
+        } catch (Throwable $cleanupException) {
+            error_log(
+                'MDRRMO Supabase cleanup exception: ' .
+                $cleanupException->getMessage()
+            );
+        }
+    }
 
     error_log(
         'MDRRMO API ERROR: ' .

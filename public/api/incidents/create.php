@@ -166,16 +166,24 @@ function fetchMalitbogBoundaryFeatures(): array
 function pointOnBoundarySegment(float $x, float $y, array $a, array $b): bool
 {
     if (!isset($a[0], $a[1], $b[0], $b[1])) return false;
-    $cross = ($x - (float)$a[0]) * ((float)$b[1] - (float)$a[1])
-        - ($y - (float)$a[1]) * ((float)$b[0] - (float)$a[0]);
+
+    $ax = (float)$a[0];
+    $ay = (float)$a[1];
+    $dx = (float)$b[0] - $ax;
+    $dy = (float)$b[1] - $ay;
+    $lengthSquared = ($dx * $dx) + ($dy * $dy);
     $tolerance = 1.0e-10;
+
+    // GeoJSON rings repeat their first coordinate at the end. Ignore that
+    // zero-length closing segment except when the point is that exact vertex.
+    if ($lengthSquared <= 1.0e-20) {
+        return abs($x - $ax) <= $tolerance && abs($y - $ay) <= $tolerance;
+    }
+
+    $cross = ($x - $ax) * $dy - ($y - $ay) * $dx;
     if (abs($cross) > $tolerance) return false;
 
-    $dot = ($x - (float)$a[0]) * ((float)$b[0] - (float)$a[0])
-        + ($y - (float)$a[1]) * ((float)$b[1] - (float)$a[1]);
-    $lengthSquared = (((float)$b[0] - (float)$a[0]) ** 2)
-        + (((float)$b[1] - (float)$a[1]) ** 2);
-
+    $dot = ($x - $ax) * $dx + ($y - $ay) * $dy;
     return $dot >= -$tolerance && $dot <= $lengthSquared + $tolerance;
 }
 

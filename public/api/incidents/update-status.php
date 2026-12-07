@@ -1,15 +1,7 @@
 <?php
 declare(strict_types=1);
 
-/**
- * Authenticated MDRRMO Command Center status transition.
- * POST /api/incidents/update-status.php
- * JSON: {"incident_id": 123, "status": "ACCEPTED"|"RESOLVED"}
- *
- * Only the Command Center server-side proxy may call this endpoint.
- * COMMAND_CENTER_STATUS_TOKEN is configured in Render and never sent to browsers.
- */
-
+/** Authenticated MDRRMO Command Center status transition. */
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 
@@ -70,19 +62,16 @@ try {
     require_once __DIR__ . '/../../../src/db_connect.php';
     $pdo = getDatabaseConnection();
 
-    // Conditional update enforces the workflow atomically and prevents duplicate transitions.
+    // Conditional update enforces REPORTED -> ACCEPTED -> RESOLVED atomically.
     $expectedCurrent = $requestedStatus === 'ACCEPTED' ? 'reported' : 'accepted';
     $stmt = $pdo->prepare(
-        'UPDATE public.emergency_incidents
+        "UPDATE public.emergency_incidents
             SET status = :new_status, updated_at = CURRENT_TIMESTAMP
           WHERE incident_id = :incident_id
             AND LOWER(status) = :expected_status
         RETURNING incident_id, emergency_type, description, persons_affected,
                   latitude, longitude, gps_accuracy, status, reported_at,
-                  updated_at, photo_path,
-                  CASE WHEN photo_path IS NULL OR photo_path = '' THEN NULL
-                       ELSE ''https://mdrrmo-api-w643.onrender.com/api/incidents/photo.php?incident_id='' || incident_id::text
-                  END AS photo_url'
+                  updated_at, photo_path"
     );
     $stmt->execute([
         ':new_status' => strtolower($requestedStatus),

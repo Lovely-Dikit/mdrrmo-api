@@ -31,7 +31,19 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
 }
 
 $expectedToken = trim((string)(getenv('COMMAND_CENTER_STATUS_TOKEN') ?: ''));
-$authorization = trim((string)($_SERVER['HTTP_AUTHORIZATION'] ?? ''));
+$authorization = trim((string)(
+    $_SERVER['HTTP_AUTHORIZATION']
+    ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
+    ?? ''
+));
+if ($authorization === '' && function_exists('getallheaders')) {
+    foreach (getallheaders() as $headerName => $headerValue) {
+        if (strtolower((string)$headerName) === 'authorization') {
+            $authorization = trim((string)$headerValue);
+            break;
+        }
+    }
+}
 if ($expectedToken === '' || !preg_match('/^Bearer\s+(.+)$/i', $authorization, $matches)
     || !hash_equals($expectedToken, trim($matches[1]))) {
     statusResponse(401, ['success' => false, 'error' => 'Unauthorized Command Center request.']);
